@@ -186,6 +186,7 @@ export default function GuideForm({
   const videoSubmitReady = useRef(false);
   const newGuideIdRef = useRef("");
   const stepsJsonRef = useRef<HTMLInputElement>(null);
+  const stepVideosJsonRef = useRef<HTMLInputElement>(null);
 
   const [heroPreview, setHeroPreview] = useState<string | null>(
     publicGuideImageUrl(guide?.hero_image_path),
@@ -246,8 +247,15 @@ export default function GuideForm({
       : { ...step, id: crypto.randomUUID() };
   }
 
-  async function prepareStepVideos(form: HTMLFormElement) {
-    const prepared = steps.map(ensureStepId);
+  type StepVideoOp = {
+    stepId: string;
+    op: "upsert" | "remove";
+    storagePath?: string;
+    fileName?: string;
+    contentType?: string;
+  };
+
+  function resolveGuideIdForVideoOps(form: HTMLFormElement): string {
     let guideId = guide?.id || "";
     if (!guideId) {
       if (!isUuid(newGuideIdRef.current)) {
@@ -259,25 +267,68 @@ export default function GuideForm({
       );
       if (newGuideInput) newGuideInput.value = guideId;
     }
+    return guideId;
+  }
 
-    const ops: Array<{
-      stepId: string;
-      op: "upsert" | "remove";
-      storagePath?: string;
-      fileName?: string;
-      contentType?: string;
-    }> = [];
-
+  function collectRemoveVideoOps(prepared: StepDraft[]): StepVideoOp[] {
+    const ops: StepVideoOp[] = [];
     for (const stepId of removedVideoStepIds) {
       if (isUuid(stepId)) ops.push({ stepId, op: "remove" });
     }
+    for (const step of prepared) {
+      if (step.removeExistingVideo && step.existingVideoName) {
+        ops.push({ stepId: step.id, op: "remove" });
+      }
+    }
+    return ops;
+  }
+
+  function writeStepVideoFormFields(
+    form: HTMLFormElement,
+    prepared: StepDraft[],
+    ops: StepVideoOp[],
+  ) {
+    const stepsInput =
+      stepsJsonRef.current ||
+      form.querySelector<HTMLInputElement>('input[name="steps_json"]');
+    if (stepsInput) {
+      stepsInput.value = JSON.stringify(
+        prepared.map((step) => ({
+          id: step.id,
+          title: step.title,
+          estimatedTime: step.estimatedTime,
+          instructions: step.instructions,
+          materialsText: step.materialsText,
+          toolsText: step.toolsText,
+          existingImagePath: step.existingImagePath,
+        })),
+      );
+    }
+
+    const videosInput =
+      stepVideosJsonRef.current ||
+      form.querySelector<HTMLInputElement>('input[name="step_videos_json"]');
+    if (videosInput) {
+      videosInput.value = JSON.stringify(ops);
+    }
+  }
+
+  /** Removals only — no network. Safe to run synchronously before submit. */
+  function prepareRemoveOnlyStepVideos(form: HTMLFormElement) {
+    const prepared = steps.map(ensureStepId);
+    resolveGuideIdForVideoOps(form);
+    writeStepVideoFormFields(form, prepared, collectRemoveVideoOps(prepared));
+  }
+
+  /** Uploads (and any paired removals) — async signed upload before submit. */
+  async function prepareStepVideos(form: HTMLFormElement) {
+    const prepared = steps.map(ensureStepId);
+    const guideId = resolveGuideIdForVideoOps(form);
+    const ops = collectRemoveVideoOps(prepared);
 
     for (const step of prepared) {
       const willSave =
         step.title.trim().length > 0 || step.instructions.trim().length > 0;
-      if (step.removeExistingVideo && step.existingVideoName) {
-        ops.push({ stepId: step.id, op: "remove" });
-      }
       const file = step.pendingVideoFile;
       if (!file) continue;
       if (!willSave) {
@@ -319,26 +370,7 @@ export default function GuideForm({
       });
     }
 
-    const stepsInput = form.querySelector<HTMLInputElement>(
-      'input[name="steps_json"]',
-    );
-    if (stepsInput) {
-      stepsInput.value = JSON.stringify(
-        prepared.map((step) => ({
-          id: step.id,
-          title: step.title,
-          estimatedTime: step.estimatedTime,
-          instructions: step.instructions,
-          materialsText: step.materialsText,
-          toolsText: step.toolsText,
-          existingImagePath: step.existingImagePath,
-        })),
-      );
-    }
-    const videosInput = form.querySelector<HTMLInputElement>(
-      'input[name="step_videos_json"]',
-    );
-    if (videosInput) videosInput.value = JSON.stringify(ops);
+    writeStepVideoFormFields(form, prepared, ops);
   }
 
   // Editing an existing Guide (including after a successful create redirect):
@@ -479,12 +511,13 @@ export default function GuideForm({
           return;
         }
 
-        const needsVideoWork =
+        const hasPendingUpload = steps.some((step) => step.pendingVideoFile);
+        const hasVideoRemoval =
           removedVideoStepIds.length > 0 ||
-          steps.some(
-            (step) => step.pendingVideoFile || step.removeExistingVideo,
-          );
-        if (needsVideoWork && !videoSubmitReady.current) {
+          steps.some((step) => step.removeExistingVideo);
+
+        // Uploads still need the async signed-URL prepare + second submit.
+        if (hasPendingUpload && !videoSubmitReady.current) {
           e.preventDefault();
           setPending(true);
           setClientError(null);
@@ -492,7 +525,10 @@ export default function GuideForm({
           try {
             await prepareStepVideos(form);
             videoSubmitReady.current = true;
-            form.requestSubmit();
+            // Let this onSubmit finish before re-entering the server action.
+            queueMicrotask(() => {
+              form.requestSubmit();
+            });
           } catch (err) {
             videoSubmitReady.current = false;
             setPending(false);
@@ -503,6 +539,24 @@ export default function GuideForm({
             );
           }
           return;
+        }
+
+        // Removals only: write ops synchronously and submit once.
+        // Avoids the async upload double-submit path that left Saving stuck.
+        if (hasVideoRemoval && !videoSubmitReady.current) {
+          try {
+            prepareRemoveOnlyStepVideos(e.currentTarget);
+          } catch (err) {
+            e.preventDefault();
+            videoSubmitReady.current = false;
+            setPending(false);
+            setClientError(
+              err instanceof Error
+                ? err.message
+                : "The step video could not be removed.",
+            );
+            return;
+          }
         }
 
         videoSubmitReady.current = false;
@@ -522,7 +576,12 @@ export default function GuideForm({
         name="steps_json"
         defaultValue={stepsJson}
       />
-      <input type="hidden" name="step_videos_json" defaultValue="[]" />
+      <input
+        ref={stepVideosJsonRef}
+        type="hidden"
+        name="step_videos_json"
+        defaultValue="[]"
+      />
       <input
         type="hidden"
         name="existing_hero_path"
