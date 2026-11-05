@@ -202,9 +202,18 @@ async function applyStepVideoOps(
         throw new Error(readError.message);
       }
       if (existing?.storage_path) {
-        await supabase.storage
+        const { error: storageError } = await supabase.storage
           .from(GUIDE_STEP_VIDEOS_BUCKET)
           .remove([String(existing.storage_path)]);
+        if (storageError) {
+          if (isMissingVideoStorage(storageError)) {
+            throw new Error(VIDEO_STORAGE_NOT_READY);
+          }
+          throw new Error(
+            storageError.message ||
+              "The step video could not be removed from storage.",
+          );
+        }
       }
       const { error: deleteError } = await supabase
         .from("guide_step_videos")
@@ -212,7 +221,9 @@ async function applyStepVideoOps(
         .eq("guide_id", guideId)
         .eq("step_id", stepId);
       if (deleteError && !isMissingVideoStorage(deleteError)) {
-        throw new Error(deleteError.message);
+        throw new Error(
+          deleteError.message || "The step video record could not be removed.",
+        );
       }
       continue;
     }
