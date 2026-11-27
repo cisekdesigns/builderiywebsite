@@ -2,11 +2,19 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  createStepAdviceAudioUploadUrl,
   createStepVideoUploadUrl,
+  getStepAdviceAdminState,
   getStepVideoAdminState,
   saveGuide,
 } from "@/app/admin/guides/actions";
 import { publicGuideImageUrl } from "@/lib/guides/paths";
+import {
+  ALLOWED_STEP_ADVICE_AUDIO_TYPES,
+  GUIDE_STEP_ADVICE_AUDIO_BUCKET,
+  MAX_STEP_ADVICE_AUDIO_BYTES,
+  safeAdviceAudioFileName,
+} from "@/lib/guides/step-advice";
 import {
   ALLOWED_STEP_VIDEO_TYPES,
   GUIDE_STEP_VIDEOS_BUCKET,
@@ -44,6 +52,13 @@ type StepDraft = {
   pendingVideoFile: File | null;
   removeExistingVideo: boolean;
   videoPickerKey: number;
+  adviceText: string;
+  existingAudioName: string | null;
+  existingAudioPreviewUrl: string | null;
+  pendingAudioFile: File | null;
+  pendingAudioPreviewUrl: string | null;
+  removeExistingAudio: boolean;
+  audioPickerKey: number;
 };
 
 type NewGuideDraft = {
@@ -89,6 +104,13 @@ function blankStep(id = ""): StepDraft {
     pendingVideoFile: null,
     removeExistingVideo: false,
     videoPickerKey: 0,
+    adviceText: "",
+    existingAudioName: null,
+    existingAudioPreviewUrl: null,
+    pendingAudioFile: null,
+    pendingAudioPreviewUrl: null,
+    removeExistingAudio: false,
+    audioPickerKey: 0,
   };
 }
 
@@ -110,6 +132,13 @@ function stepFromGuide(step: GuideRow["steps"][number]): StepDraft {
     pendingVideoFile: null,
     removeExistingVideo: false,
     videoPickerKey: 0,
+    adviceText: "",
+    existingAudioName: null,
+    existingAudioPreviewUrl: null,
+    pendingAudioFile: null,
+    pendingAudioPreviewUrl: null,
+    removeExistingAudio: false,
+    audioPickerKey: 0,
   };
 }
 
@@ -182,11 +211,14 @@ export default function GuideForm({
     guide?.steps?.length ? guide.steps.map(stepFromGuide) : [blankStep()],
   );
   const [removedVideoStepIds, setRemovedVideoStepIds] = useState<string[]>([]);
+  const [removedAdviceStepIds, setRemovedAdviceStepIds] = useState<string[]>([]);
   const [videoStorageReady, setVideoStorageReady] = useState(false);
-  const videoSubmitReady = useRef(false);
+  const [adviceStorageReady, setAdviceStorageReady] = useState(false);
+  const mediaSubmitReady = useRef(false);
   const newGuideIdRef = useRef("");
   const stepsJsonRef = useRef<HTMLInputElement>(null);
   const stepVideosJsonRef = useRef<HTMLInputElement>(null);
+  const stepAdviceJsonRef = useRef<HTMLInputElement>(null);
 
   const [heroPreview, setHeroPreview] = useState<string | null>(
     publicGuideImageUrl(guide?.hero_image_path),
@@ -233,6 +265,23 @@ export default function GuideForm({
         current.map((step) => {
           const match = result.videos.find((video) => video.stepId === step.id);
           return match ? { ...step, existingVideoName: match.fileName } : step;
+        }),
+      );
+    });
+    getStepAdviceAdminState(guide?.id || null).then((result) => {
+      if (cancelled) return;
+      setAdviceStorageReady(result.storageReady);
+      if (result.advice.length === 0) return;
+      setSteps((current) =>
+        current.map((step) => {
+          const match = result.advice.find((row) => row.stepId === step.id);
+          if (!match) return step;
+          return {
+            ...step,
+            adviceText: match.adviceText || "",
+            existingAudioName: match.fileName,
+            existingAudioPreviewUrl: match.previewUrl,
+          };
         }),
       );
     });
@@ -283,10 +332,19 @@ export default function GuideForm({
     return ops;
   }
 
-  function writeStepVideoFormFields(
+  type StepAdviceAudioOp = {
+    stepId: string;
+    op: "upsert" | "remove";
+    storagePath?: string;
+    fileName?: string;
+    contentType?: string;
+  };
+
+  function writeStepMediaFormFields(
     form: HTMLFormElement,
     prepared: StepDraft[],
-    ops: StepVideoOp[],
+    videoOps: StepVideoOp[],
+    audioOps: StepAdviceAudioOp[],
   ) {
     const stepsInput =
       stepsJsonRef.current ||
@@ -309,68 +367,150 @@ export default function GuideForm({
       stepVideosJsonRef.current ||
       form.querySelector<HTMLInputElement>('input[name="step_videos_json"]');
     if (videosInput) {
-      videosInput.value = JSON.stringify(ops);
+      videosInput.value = JSON.stringify(videoOps);
+    }
+
+    const adviceInput =
+      stepAdviceJsonRef.current ||
+      form.querySelector<HTMLInputElement>('input[name="step_advice_json"]');
+    if (adviceInput) {
+      const adviceSteps = prepared.map((step) => ({
+        stepId: step.id,
+        adviceText: step.adviceText,
+      }));
+      for (const stepId of removedAdviceStepIds) {
+        if (!isUuid(stepId)) continue;
+        if (adviceSteps.some((step) => step.stepId === stepId)) continue;
+        // Deleted steps: clear written advice so the row can be removed.
+        adviceSteps.push({ stepId, adviceText: "" });
+      }
+      adviceInput.value = JSON.stringify({
+        steps: adviceSteps,
+        audioOps,
+      });
     }
   }
 
-  /** Removals only — no network. Safe to run synchronously before submit. */
-  function prepareRemoveOnlyStepVideos(form: HTMLFormElement) {
+  function collectRemoveAdviceAudioOps(
+    prepared: StepDraft[],
+  ): StepAdviceAudioOp[] {
+    const ops: StepAdviceAudioOp[] = [];
+    for (const stepId of removedAdviceStepIds) {
+      if (isUuid(stepId)) ops.push({ stepId, op: "remove" });
+    }
+    for (const step of prepared) {
+      if (step.removeExistingAudio && step.existingAudioName) {
+        ops.push({ stepId: step.id, op: "remove" });
+      }
+    }
+    return ops;
+  }
+
+  /** Removals / text-only — no network. Safe to run synchronously before submit. */
+  function prepareSyncStepMedia(form: HTMLFormElement) {
     const prepared = steps.map(ensureStepId);
     resolveGuideIdForVideoOps(form);
-    writeStepVideoFormFields(form, prepared, collectRemoveVideoOps(prepared));
+    writeStepMediaFormFields(
+      form,
+      prepared,
+      collectRemoveVideoOps(prepared),
+      collectRemoveAdviceAudioOps(prepared),
+    );
   }
 
   /** Uploads (and any paired removals) — async signed upload before submit. */
-  async function prepareStepVideos(form: HTMLFormElement) {
+  async function prepareStepMediaUploads(form: HTMLFormElement) {
     const prepared = steps.map(ensureStepId);
     const guideId = resolveGuideIdForVideoOps(form);
-    const ops = collectRemoveVideoOps(prepared);
+    const videoOps = collectRemoveVideoOps(prepared);
+    const audioOps = collectRemoveAdviceAudioOps(prepared);
+    const supabase = createClient();
 
     for (const step of prepared) {
       const willSave =
         step.title.trim().length > 0 || step.instructions.trim().length > 0;
-      const file = step.pendingVideoFile;
-      if (!file) continue;
-      if (!willSave) {
-        throw new Error(
-          "Add a title or instructions before attaching a step video.",
-        );
-      }
-      if (!ALLOWED_STEP_VIDEO_TYPES.has(file.type)) {
-        throw new Error("Please upload an MP4 or MOV video.");
-      }
-      if (file.size > MAX_STEP_VIDEO_BYTES) {
-        throw new Error("Step videos must be 100 MB or smaller.");
-      }
+      const videoFile = step.pendingVideoFile;
+      if (videoFile) {
+        if (!willSave) {
+          throw new Error(
+            "Add a title or instructions before attaching a step video.",
+          );
+        }
+        if (!ALLOWED_STEP_VIDEO_TYPES.has(videoFile.type)) {
+          throw new Error("Please upload an MP4 or MOV video.");
+        }
+        if (videoFile.size > MAX_STEP_VIDEO_BYTES) {
+          throw new Error("Step videos must be 100 MB or smaller.");
+        }
 
-      const ticket = await createStepVideoUploadUrl({
-        guideId,
-        stepId: step.id,
-        fileName: safeVideoFileName(file.name),
-        contentType: file.type,
-        fileSize: file.size,
-      });
-      if (!ticket.ok) throw new Error(ticket.error);
-
-      const supabase = createClient();
-      const { error } = await supabase.storage
-        .from(GUIDE_STEP_VIDEOS_BUCKET)
-        .uploadToSignedUrl(ticket.path, ticket.token, file, {
-          contentType: file.type,
+        const ticket = await createStepVideoUploadUrl({
+          guideId,
+          stepId: step.id,
+          fileName: safeVideoFileName(videoFile.name),
+          contentType: videoFile.type,
+          fileSize: videoFile.size,
         });
-      if (error) {
-        throw new Error("The step video could not be uploaded.");
+        if (!ticket.ok) throw new Error(ticket.error);
+
+        const { error } = await supabase.storage
+          .from(GUIDE_STEP_VIDEOS_BUCKET)
+          .uploadToSignedUrl(ticket.path, ticket.token, videoFile, {
+            contentType: videoFile.type,
+          });
+        if (error) {
+          throw new Error("The step video could not be uploaded.");
+        }
+        videoOps.push({
+          stepId: step.id,
+          op: "upsert",
+          storagePath: ticket.path,
+          fileName: safeVideoFileName(videoFile.name),
+          contentType: videoFile.type,
+        });
       }
-      ops.push({
-        stepId: step.id,
-        op: "upsert",
-        storagePath: ticket.path,
-        fileName: safeVideoFileName(file.name),
-        contentType: file.type,
-      });
+
+      const audioFile = step.pendingAudioFile;
+      if (audioFile) {
+        if (!willSave) {
+          throw new Error(
+            "Add a title or instructions before attaching advice audio.",
+          );
+        }
+        if (!ALLOWED_STEP_ADVICE_AUDIO_TYPES.has(audioFile.type)) {
+          throw new Error("Please upload an MP3 or M4A audio file.");
+        }
+        if (audioFile.size > MAX_STEP_ADVICE_AUDIO_BYTES) {
+          throw new Error("Advice audio must be 5 MB or smaller.");
+        }
+
+        const ticket = await createStepAdviceAudioUploadUrl({
+          guideId,
+          stepId: step.id,
+          fileName: safeAdviceAudioFileName(audioFile.name),
+          contentType: audioFile.type,
+          fileSize: audioFile.size,
+        });
+        if (!ticket.ok) throw new Error(ticket.error);
+
+        const { error } = await supabase.storage
+          .from(GUIDE_STEP_ADVICE_AUDIO_BUCKET)
+          .uploadToSignedUrl(ticket.path, ticket.token, audioFile, {
+            contentType: audioFile.type,
+          });
+        if (error) {
+          throw new Error("The advice audio could not be uploaded.");
+        }
+        audioOps.push({
+          stepId: step.id,
+          op: "upsert",
+          storagePath: ticket.path,
+          fileName: safeAdviceAudioFileName(audioFile.name),
+          contentType: audioFile.type,
+        });
+      }
     }
 
-    writeStepVideoFormFields(form, prepared, ops);
+    writeStepMediaFormFields(form, prepared, videoOps, audioOps);
   }
 
   // Editing an existing Guide (including after a successful create redirect):
@@ -505,61 +645,73 @@ export default function GuideForm({
         const validationError = validateImageFiles(e.currentTarget);
         if (validationError) {
           e.preventDefault();
-          videoSubmitReady.current = false;
+          mediaSubmitReady.current = false;
           setClientError(validationError);
           setPending(false);
           return;
         }
 
-        const hasPendingUpload = steps.some((step) => step.pendingVideoFile);
-        const hasVideoRemoval =
+        const hasPendingUpload = steps.some(
+          (step) => step.pendingVideoFile || step.pendingAudioFile,
+        );
+        const hasMediaRemoval =
           removedVideoStepIds.length > 0 ||
-          steps.some((step) => step.removeExistingVideo);
+          removedAdviceStepIds.length > 0 ||
+          steps.some(
+            (step) => step.removeExistingVideo || step.removeExistingAudio,
+          );
+        const hasAdviceTextEdits = steps.some((step) => {
+          // Always sync advice text when present or cleared on an existing step.
+          return Boolean(step.id) || step.adviceText.trim().length > 0;
+        });
 
         // Uploads still need the async signed-URL prepare + second submit.
-        if (hasPendingUpload && !videoSubmitReady.current) {
+        if (hasPendingUpload && !mediaSubmitReady.current) {
           e.preventDefault();
           setPending(true);
           setClientError(null);
           const form = e.currentTarget;
           try {
-            await prepareStepVideos(form);
-            videoSubmitReady.current = true;
+            await prepareStepMediaUploads(form);
+            mediaSubmitReady.current = true;
             // Let this onSubmit finish before re-entering the server action.
             queueMicrotask(() => {
               form.requestSubmit();
             });
           } catch (err) {
-            videoSubmitReady.current = false;
+            mediaSubmitReady.current = false;
             setPending(false);
             setClientError(
               err instanceof Error
                 ? err.message
-                : "The step video could not be uploaded.",
+                : "Media could not be uploaded.",
             );
           }
           return;
         }
 
-        // Removals only: write ops synchronously and submit once.
+        // Removals / advice text: write ops synchronously and submit once.
         // Avoids the async upload double-submit path that left Saving stuck.
-        if (hasVideoRemoval && !videoSubmitReady.current) {
+        if (
+          (hasMediaRemoval || hasAdviceTextEdits) &&
+          !mediaSubmitReady.current
+        ) {
           try {
-            prepareRemoveOnlyStepVideos(e.currentTarget);
+            prepareSyncStepMedia(e.currentTarget);
           } catch (err) {
             e.preventDefault();
-            videoSubmitReady.current = false;
+            mediaSubmitReady.current = false;
             setPending(false);
             setClientError(
               err instanceof Error
                 ? err.message
-                : "The step video could not be removed.",
+                : "Step media could not be updated.",
             );
             return;
           }
         }
 
-        videoSubmitReady.current = false;
+        mediaSubmitReady.current = false;
         setClientError(null);
         setPending(true);
       }}
@@ -581,6 +733,12 @@ export default function GuideForm({
         type="hidden"
         name="step_videos_json"
         defaultValue="[]"
+      />
+      <input
+        ref={stepAdviceJsonRef}
+        type="hidden"
+        name="step_advice_json"
+        defaultValue="{}"
       />
       <input
         type="hidden"
@@ -837,6 +995,17 @@ export default function GuideForm({
                       current.includes(step.id) ? current : [...current, step.id],
                     );
                   }
+                  if (
+                    step.id &&
+                    (step.existingAudioName || step.adviceText.trim())
+                  ) {
+                    setRemovedAdviceStepIds((current) =>
+                      current.includes(step.id) ? current : [...current, step.id],
+                    );
+                  }
+                  if (step.pendingAudioPreviewUrl) {
+                    URL.revokeObjectURL(step.pendingAudioPreviewUrl);
+                  }
                   setSteps((prev) => prev.filter((_, i) => i !== index));
                 }}
                 className="text-sm text-[#9A9A9A]"
@@ -966,6 +1135,105 @@ export default function GuideForm({
               }
               className="w-full rounded-lg border border-[#2A2A2A] bg-[#121212] px-3 py-2 text-sm text-[#EDEBE4]"
             />
+            <div className="space-y-2 rounded-lg border border-[#2A2A2A] bg-[#121212] p-3">
+              <p className="text-sm text-[#9A9A9A]">Written advice (optional)</p>
+              <textarea
+                placeholder="Firsthand advice for this step"
+                rows={3}
+                value={step.adviceText}
+                onChange={(e) =>
+                  setSteps((prev) =>
+                    prev.map((row, i) =>
+                      i === index
+                        ? { ...row, adviceText: e.target.value }
+                        : row,
+                    ),
+                  )
+                }
+                className="w-full rounded-lg border border-[#2A2A2A] bg-[#1C1C1C] px-3 py-2 text-sm text-[#EDEBE4]"
+              />
+              <p className="text-xs text-[#9A9A9A]">
+                Leave blank to remove written advice on save.
+              </p>
+            </div>
+            <div className="space-y-2 rounded-lg border border-[#2A2A2A] bg-[#121212] p-3">
+              <p className="text-sm text-[#9A9A9A]">Audio advice (optional)</p>
+              <input
+                key={step.audioPickerKey}
+                type="file"
+                accept="audio/mpeg,audio/mp4,audio/x-m4a,audio/m4a,.mp3,.m4a"
+                disabled={!adviceStorageReady || pending}
+                className="block w-full text-sm text-[#EDEBE4] disabled:opacity-60"
+                onChange={(e) => {
+                  const file = e.target.files?.[0] || null;
+                  setSteps((prev) =>
+                    prev.map((row, i) => {
+                      if (i !== index) return row;
+                      if (row.pendingAudioPreviewUrl) {
+                        URL.revokeObjectURL(row.pendingAudioPreviewUrl);
+                      }
+                      return {
+                        ...row,
+                        pendingAudioFile: file,
+                        pendingAudioPreviewUrl: file
+                          ? URL.createObjectURL(file)
+                          : null,
+                        removeExistingAudio: false,
+                      };
+                    }),
+                  );
+                }}
+              />
+              <p className="text-xs text-[#9A9A9A]">
+                {!adviceStorageReady
+                  ? "Advice audio upload is not available until staging storage is set up."
+                  : step.pendingAudioFile
+                    ? `Selected: ${step.pendingAudioFile.name}. Uploads when you save. Max 5 MB (MP3/M4A).`
+                    : step.removeExistingAudio
+                      ? "This audio will be removed when you save."
+                      : step.existingAudioName
+                        ? `Current audio: ${step.existingAudioName}`
+                        : "No audio. Max 5 MB (MP3/M4A)."}
+              </p>
+              {step.pendingAudioPreviewUrl ||
+              (!step.removeExistingAudio && step.existingAudioPreviewUrl) ? (
+                <audio
+                  controls
+                  preload="metadata"
+                  src={
+                    step.pendingAudioPreviewUrl ||
+                    step.existingAudioPreviewUrl ||
+                    undefined
+                  }
+                  className="w-full"
+                />
+              ) : null}
+              {step.existingAudioName || step.pendingAudioFile ? (
+                <button
+                  type="button"
+                  className="text-sm text-[#9A9A9A]"
+                  onClick={() =>
+                    setSteps((prev) =>
+                      prev.map((row, i) => {
+                        if (i !== index) return row;
+                        if (row.pendingAudioPreviewUrl) {
+                          URL.revokeObjectURL(row.pendingAudioPreviewUrl);
+                        }
+                        return {
+                          ...row,
+                          pendingAudioFile: null,
+                          pendingAudioPreviewUrl: null,
+                          removeExistingAudio: Boolean(row.existingAudioName),
+                          audioPickerKey: row.audioPickerKey + 1,
+                        };
+                      }),
+                    )
+                  }
+                >
+                  Remove audio
+                </button>
+              ) : null}
+            </div>
             <input
               placeholder="Materials used (comma-separated)"
               value={step.materialsText}

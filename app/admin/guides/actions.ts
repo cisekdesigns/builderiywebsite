@@ -11,6 +11,16 @@ import {
 } from "@/lib/guides/paths";
 import { uniqueSlug } from "@/lib/guides/storage";
 import {
+  ALLOWED_STEP_ADVICE_AUDIO_TYPES,
+  GUIDE_STEP_ADVICE_AUDIO_BUCKET,
+  adviceAudioExtension,
+  isSafeStepAdviceAudioPath,
+  MAX_STEP_ADVICE_AUDIO_BYTES,
+  normalizeAdviceText,
+  safeAdviceAudioFileName,
+  stepAdviceAudioObjectPath,
+} from "@/lib/guides/step-advice";
+import {
   ALLOWED_STEP_VIDEO_TYPES,
   GUIDE_STEP_VIDEOS_BUCKET,
   isSafeStepVideoPath,
@@ -279,6 +289,326 @@ async function applyStepVideoOps(
   }
 }
 
+const ADVICE_STORAGE_NOT_READY =
+  "Step advice storage is not set up on staging yet. Save the Guide without advice audio, or apply the staging SQL first.";
+
+type AdviceAudioOp = {
+  stepId: string;
+  op: "upsert" | "remove";
+  storagePath?: string;
+  fileName?: string;
+  contentType?: string;
+};
+
+type AdviceStepPayload = {
+  stepId: string;
+  adviceText?: string | null;
+};
+
+type AdviceFormPayload = {
+  steps: AdviceStepPayload[];
+  audioOps: AdviceAudioOp[];
+};
+
+function isMissingAdviceStorage(error: {
+  code?: string;
+  message?: string;
+} | null): boolean {
+  if (!error) return false;
+  const message = `${error.code || ""} ${error.message || ""}`.toLowerCase();
+  return (
+    error.code === "PGRST205" ||
+    error.code === "42P01" ||
+    (message.includes("guide_step_advice") &&
+      (message.includes("schema cache") ||
+        message.includes("does not exist") ||
+        message.includes("could not find"))) ||
+    (message.includes("guide-step-advice-audio") &&
+      message.includes("bucket not found")) ||
+    message.includes("bucket not found")
+  );
+}
+
+function parseAdvicePayload(raw: string): AdviceFormPayload {
+  try {
+    const parsed = JSON.parse(raw || "{}") as AdviceFormPayload;
+    return {
+      steps: Array.isArray(parsed?.steps) ? parsed.steps : [],
+      audioOps: Array.isArray(parsed?.audioOps) ? parsed.audioOps : [],
+    };
+  } catch {
+    return { steps: [], audioOps: [] };
+  }
+}
+
+export async function getStepAdviceAdminState(guideId: string | null): Promise<{
+  storageReady: boolean;
+  advice: Array<{
+    stepId: string;
+    adviceText: string;
+    fileName: string | null;
+    previewUrl: string | null;
+  }>;
+}> {
+  const { supabase } = await requireGuideAdmin();
+  if (!guideId || !isUuid(guideId)) {
+    const { error } = await supabase
+      .from("guide_step_advice")
+      .select("step_id", { head: true, count: "exact" });
+    return { storageReady: !error, advice: [] };
+  }
+
+  const { data, error } = await supabase
+    .from("guide_step_advice")
+    .select("step_id, advice_text, file_name, storage_path")
+    .eq("guide_id", guideId);
+  if (error) {
+    return { storageReady: false, advice: [] };
+  }
+
+  const advice = [];
+  for (const row of data || []) {
+    const stepId = String(row.step_id || "");
+    if (!isUuid(stepId)) continue;
+    const adviceText = normalizeAdviceText(row.advice_text) || "";
+    const storagePath =
+      typeof row.storage_path === "string" ? row.storage_path.trim() : "";
+    const fileName =
+      typeof row.file_name === "string" && row.file_name.trim()
+        ? row.file_name.trim()
+        : null;
+    let previewUrl: string | null = null;
+    if (storagePath) {
+      const { data: signed } = await supabase.storage
+        .from(GUIDE_STEP_ADVICE_AUDIO_BUCKET)
+        .createSignedUrl(storagePath, 600);
+      previewUrl = signed?.signedUrl || null;
+    }
+    advice.push({
+      stepId,
+      adviceText,
+      fileName,
+      previewUrl,
+    });
+  }
+
+  return { storageReady: true, advice };
+}
+
+export async function createStepAdviceAudioUploadUrl(input: {
+  guideId: string;
+  stepId: string;
+  fileName: string;
+  contentType: string;
+  fileSize: number;
+}): Promise<{ ok: true; path: string; token: string } | { ok: false; error: string }> {
+  const { supabase } = await requireGuideAdmin();
+  const guideId = String(input.guideId || "").trim();
+  const stepId = String(input.stepId || "").trim();
+  const contentType = String(input.contentType || "").trim();
+  const fileSize = Number(input.fileSize);
+
+  if (!isUuid(guideId) || !isUuid(stepId)) {
+    return { ok: false, error: "The advice audio could not be attached to this step." };
+  }
+  if (!ALLOWED_STEP_ADVICE_AUDIO_TYPES.has(contentType)) {
+    return { ok: false, error: "Please upload an MP3 or M4A audio file." };
+  }
+  if (
+    !Number.isFinite(fileSize) ||
+    fileSize <= 0 ||
+    fileSize > MAX_STEP_ADVICE_AUDIO_BYTES
+  ) {
+    return { ok: false, error: "Advice audio must be 5 MB or smaller." };
+  }
+
+  const ext = adviceAudioExtension(contentType);
+  if (!ext) {
+    return { ok: false, error: "Please upload an MP3 or M4A audio file." };
+  }
+
+  const path = stepAdviceAudioObjectPath(guideId, stepId, randomUUID(), ext);
+  const { data, error } = await supabase.storage
+    .from(GUIDE_STEP_ADVICE_AUDIO_BUCKET)
+    .createSignedUploadUrl(path, { upsert: false });
+
+  if (error || !data?.token) {
+    if (isMissingAdviceStorage(error)) {
+      return { ok: false, error: ADVICE_STORAGE_NOT_READY };
+    }
+    return {
+      ok: false,
+      error: "The advice audio could not be prepared for upload.",
+    };
+  }
+
+  return { ok: true, path, token: data.token };
+}
+
+async function applyStepAdviceOps(
+  supabase: Awaited<ReturnType<typeof requireGuideAdmin>>["supabase"],
+  guideId: string,
+  savedStepIds: Set<string>,
+  raw: string,
+) {
+  const payload = parseAdvicePayload(raw);
+  if (payload.steps.length === 0 && payload.audioOps.length === 0) {
+    return;
+  }
+
+  const textByStep = new Map<string, string | null>();
+  for (const step of payload.steps) {
+    const stepId = String(step.stepId || "").trim();
+    if (!isUuid(stepId)) continue;
+    // Include deleted-step clears (empty text) even when stepId is not saved.
+    textByStep.set(stepId, normalizeAdviceText(step.adviceText));
+  }
+
+  const audioOpByStep = new Map<string, AdviceAudioOp>();
+  for (const op of payload.audioOps) {
+    const stepId = String(op.stepId || "").trim();
+    if (!isUuid(stepId)) {
+      throw new Error("The advice audio could not be attached to this step.");
+    }
+    audioOpByStep.set(stepId, op);
+  }
+
+  const touchedStepIds = new Set<string>([
+    ...textByStep.keys(),
+    ...audioOpByStep.keys(),
+  ]);
+
+  for (const stepId of touchedStepIds) {
+    const audioOp = audioOpByStep.get(stepId);
+    const requestedText = textByStep.has(stepId)
+      ? textByStep.get(stepId) ?? null
+      : undefined;
+
+    if (!savedStepIds.has(stepId)) {
+      // Deleted steps may only clear advice (empty text + optional audio remove).
+      const clearingOnly =
+        requestedText == null &&
+        (!audioOp || audioOp.op === "remove");
+      if (!clearingOnly) {
+        throw new Error(
+          "Add a title or instructions before attaching step advice.",
+        );
+      }
+    }
+
+    const { data: existing, error: readError } = await supabase
+      .from("guide_step_advice")
+      .select("advice_text, storage_path, file_name, content_type")
+      .eq("guide_id", guideId)
+      .eq("step_id", stepId)
+      .maybeSingle();
+    if (readError) {
+      if (isMissingAdviceStorage(readError)) {
+        throw new Error(ADVICE_STORAGE_NOT_READY);
+      }
+      throw new Error(readError.message);
+    }
+
+    const nextText =
+      requestedText !== undefined
+        ? requestedText
+        : normalizeAdviceText(existing?.advice_text);
+    let nextPath =
+      typeof existing?.storage_path === "string" && existing.storage_path.trim()
+        ? existing.storage_path.trim()
+        : null;
+    let nextFileName =
+      typeof existing?.file_name === "string" && existing.file_name.trim()
+        ? existing.file_name.trim()
+        : null;
+    let nextContentType =
+      typeof existing?.content_type === "string" && existing.content_type.trim()
+        ? existing.content_type.trim()
+        : null;
+    let previousPathToDelete: string | null = null;
+
+    if (audioOp?.op === "remove") {
+      if (nextPath) {
+        previousPathToDelete = nextPath;
+      }
+      nextPath = null;
+      nextFileName = null;
+      nextContentType = null;
+    } else if (audioOp?.op === "upsert") {
+      const storagePath = String(audioOp.storagePath || "").trim();
+      const contentType = String(audioOp.contentType || "").trim();
+      if (
+        !isSafeStepAdviceAudioPath(guideId, stepId, storagePath) ||
+        !ALLOWED_STEP_ADVICE_AUDIO_TYPES.has(contentType)
+      ) {
+        throw new Error("The advice audio upload was rejected.");
+      }
+      if (nextPath && nextPath !== storagePath) {
+        previousPathToDelete = nextPath;
+      }
+      nextPath = storagePath;
+      nextFileName = safeAdviceAudioFileName(String(audioOp.fileName || "advice-audio"));
+      nextContentType = contentType;
+    }
+
+    const hasText = Boolean(nextText);
+    const hasAudio = Boolean(nextPath);
+
+    if (!hasText && !hasAudio) {
+      if (existing) {
+        const { error: deleteError } = await supabase
+          .from("guide_step_advice")
+          .delete()
+          .eq("guide_id", guideId)
+          .eq("step_id", stepId);
+        if (deleteError && !isMissingAdviceStorage(deleteError)) {
+          throw new Error(
+            deleteError.message || "The step advice could not be removed.",
+          );
+        }
+      }
+      if (previousPathToDelete) {
+        await supabase.storage
+          .from(GUIDE_STEP_ADVICE_AUDIO_BUCKET)
+          .remove([previousPathToDelete]);
+      }
+      continue;
+    }
+
+    const row = {
+      guide_id: guideId,
+      step_id: stepId,
+      advice_text: nextText,
+      storage_path: nextPath,
+      file_name: nextFileName,
+      content_type: nextContentType,
+      updated_at: new Date().toISOString(),
+    };
+
+    const { error: writeError } = existing
+      ? await supabase
+          .from("guide_step_advice")
+          .update(row)
+          .eq("guide_id", guideId)
+          .eq("step_id", stepId)
+      : await supabase.from("guide_step_advice").insert(row);
+
+    if (writeError) {
+      // Preserve prior audio if the DB write fails after a replacement upload.
+      if (isMissingAdviceStorage(writeError)) {
+        throw new Error(ADVICE_STORAGE_NOT_READY);
+      }
+      throw new Error(writeError.message);
+    }
+
+    if (previousPathToDelete) {
+      await supabase.storage
+        .from(GUIDE_STEP_ADVICE_AUDIO_BUCKET)
+        .remove([previousPathToDelete]);
+    }
+  }
+}
+
 const ALLOWED_IMAGE_TYPES = new Set(["image/jpeg", "image/png"]);
 const IMAGE_TYPE_ERROR = "Please upload a JPEG or PNG image.";
 
@@ -466,11 +796,22 @@ export async function saveGuide(formData: FormData) {
       if (error) throw new Error(error.message);
     }
 
+    const savedStepIds = new Set(
+      steps.map((step) => step.id).filter((id): id is string => Boolean(id)),
+    );
+
     await applyStepVideoOps(
       supabase,
       guideId,
-      new Set(steps.map((step) => step.id).filter((id): id is string => Boolean(id))),
+      savedStepIds,
       String(formData.get("step_videos_json") || "[]"),
+    );
+
+    await applyStepAdviceOps(
+      supabase,
+      guideId,
+      savedStepIds,
+      String(formData.get("step_advice_json") || "{}"),
     );
 
     if (isFeatured) {
