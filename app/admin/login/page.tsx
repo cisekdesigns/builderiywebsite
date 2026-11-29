@@ -13,7 +13,7 @@ export default async function AdminLoginPage({
     message = "Invalid email or password.";
   } else if (error === "unauthorized") {
     message =
-      "This account is signed in but is not a Guide Admin. Access denied.";
+      "This account is signed in but is not authorized for Admin access.";
   }
 
   return (
@@ -23,7 +23,7 @@ export default async function AdminLoginPage({
           className="text-xl tracking-[0.12em]"
           style={{ fontFamily: "Aboreto, serif" }}
         >
-          BUILDERIY GUIDE ADMIN
+          BUILDERIY ADMIN
         </p>
         <p className="mt-3 text-sm text-[#9A9A9A]">
           Sign in with your BuilderiY Staging account.

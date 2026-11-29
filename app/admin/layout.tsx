@@ -1,28 +1,15 @@
 import Link from "next/link";
 import { signOut } from "@/app/admin/login/actions";
-import { createClient } from "@/lib/supabase/server";
+import { getAdminFlags } from "@/lib/inspo/auth";
 
 export default async function AdminLayout({
   children,
 }: {
   children: React.ReactNode;
 }) {
-  const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  const { user, isGuideAdmin, isInspoAdmin } = await getAdminFlags();
 
-  let isGuideAdmin = false;
-  if (user) {
-    const { data: profile } = await supabase
-      .from("profiles")
-      .select("is_guide_admin")
-      .eq("id", user.id)
-      .maybeSingle();
-    isGuideAdmin = Boolean(profile?.is_guide_admin);
-  }
-
-  if (!user || !isGuideAdmin) {
+  if (!user || (!isGuideAdmin && !isInspoAdmin)) {
     return <>{children}</>;
   }
 
@@ -32,18 +19,28 @@ export default async function AdminLayout({
         <div className="mx-auto flex w-full max-w-5xl items-center justify-between px-6 py-4">
           <div className="flex items-center gap-6">
             <Link
-              href="/admin/guides"
+              href={isGuideAdmin ? "/admin/guides" : "/admin/inspo"}
               className="text-sm tracking-[0.14em]"
               style={{ fontFamily: "Aboreto, serif" }}
             >
-              GUIDE ADMIN
+              BUILDERIY ADMIN
             </Link>
-            <Link
-              href="/admin/guides"
-              className="text-sm text-[#9A9A9A] transition hover:text-[#FFFFFF]"
-            >
-              Guides
-            </Link>
+            {isGuideAdmin ? (
+              <Link
+                href="/admin/guides"
+                className="text-sm text-[#9A9A9A] transition hover:text-[#FFFFFF]"
+              >
+                Guides
+              </Link>
+            ) : null}
+            {isInspoAdmin ? (
+              <Link
+                href="/admin/inspo"
+                className="text-sm text-[#9A9A9A] transition hover:text-[#FFFFFF]"
+              >
+                Inspo
+              </Link>
+            ) : null}
           </div>
           <form action={signOut}>
             <button
