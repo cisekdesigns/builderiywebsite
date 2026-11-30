@@ -6,6 +6,7 @@ import {
   saveInspoCollection,
 } from "@/app/admin/inspo/actions";
 import AspectCropDialog from "@/components/inspo/AspectCropDialog";
+import GenerateImagesModal from "@/components/inspo/GenerateImagesModal";
 import InspoHeroCardPreview from "@/components/inspo/InspoHeroCardPreview";
 import {
   INSPO_HERO_ASPECT_RATIO,
@@ -75,6 +76,7 @@ export default function InspoCollectionForm({
   const [clientError, setClientError] = useState<string | null>(null);
   const [uploadProgress, setUploadProgress] = useState<string | null>(null);
   const [cropTarget, setCropTarget] = useState<CropTarget | null>(null);
+  const [generateOpen, setGenerateOpen] = useState(false);
   const [pending, startTransition] = useTransition();
   const formRef = useRef<HTMLFormElement>(null);
   const preparingRef = useRef(false);
@@ -560,9 +562,11 @@ export default function InspoCollectionForm({
                   </button>
                 </div>
                 <p className="mt-2 text-[10px] uppercase tracking-[0.14em] text-[#9A9A9A]">
-                  {photo.authenticity === "ai_concept"
-                    ? "AI concept"
-                    : "Authentic"}
+                  {photo.source_type === "openai_generated"
+                    ? "Generated"
+                    : photo.authenticity === "ai_concept"
+                      ? "AI concept"
+                      : "Authentic"}
                 </p>
               </div>
             );
@@ -611,7 +615,7 @@ export default function InspoCollectionForm({
 
       <section className="rounded-[1.5rem] border border-[#2A2A2A] bg-[#121212] p-6 space-y-3">
         <h2 className="text-xs uppercase tracking-[0.22em] text-[#9A9A9A]">
-          Coming soon
+          Tools
         </h2>
         <div className="flex flex-wrap gap-3">
           <button
@@ -623,14 +627,17 @@ export default function InspoCollectionForm({
           </button>
           <button
             type="button"
-            disabled
-            className="cursor-not-allowed rounded-xl border border-[#2A2A2A] bg-[#1C1C1C] px-4 py-2 text-sm text-[#6A6A6A]"
+            disabled={isNew}
+            onClick={() => setGenerateOpen(true)}
+            className="rounded-xl border border-[#2A2A2A] bg-[#1C1C1C] px-4 py-2 text-sm text-[#EDEBE4] transition hover:border-[#5A5A5A] disabled:cursor-not-allowed disabled:text-[#6A6A6A]"
           >
             Generate Images
           </button>
         </div>
         <p className="text-xs text-[#9A9A9A]">
-          External photography APIs and OpenAI generation will plug in here.
+          {isNew
+            ? "Save the collection first to generate images. Import Photos remains unchanged."
+            : "Generate AI concept images for this collection. Import Photos remains unchanged."}
         </p>
       </section>
 
@@ -665,6 +672,17 @@ export default function InspoCollectionForm({
           </button>
         ) : null}
       </div>
+
+      {generateOpen && collection ? (
+        <GenerateImagesModal
+          collectionId={collection.id}
+          onClose={() => setGenerateOpen(false)}
+          onAccepted={() => {
+            // Refresh server-rendered photographs/cover after accept.
+            window.location.reload();
+          }}
+        />
+      ) : null}
 
       {cropTarget ? (
         <AspectCropDialog
