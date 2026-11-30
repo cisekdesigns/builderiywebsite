@@ -28,16 +28,19 @@ export async function signInWithPassword(formData: FormData) {
 
   const { data: profile } = await supabase
     .from("profiles")
-    .select("is_guide_admin")
+    .select("is_guide_admin, is_inspo_admin")
     .eq("id", user.id)
     .maybeSingle();
 
-  if (!profile?.is_guide_admin) {
+  const isGuideAdmin = Boolean(profile?.is_guide_admin);
+  const isInspoAdmin = Boolean(profile?.is_inspo_admin);
+
+  if (!isGuideAdmin && !isInspoAdmin) {
     await supabase.auth.signOut();
     redirect("/admin/login?error=unauthorized");
   }
 
-  redirect("/admin/guides");
+  redirect(isGuideAdmin ? "/admin/guides" : "/admin/inspo");
 }
 
 export async function signOut() {

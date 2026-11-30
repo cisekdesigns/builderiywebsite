@@ -50,16 +50,20 @@ export async function updateSession(request: NextRequest) {
   if (user) {
     const { data: profile } = await supabase
       .from("profiles")
-      .select("is_guide_admin")
+      .select("is_guide_admin, is_inspo_admin")
       .eq("id", user.id)
       .maybeSingle();
 
     const isGuideAdmin = Boolean(profile?.is_guide_admin);
+    const isInspoAdmin = Boolean(profile?.is_inspo_admin);
+    const isAnyAdmin = isGuideAdmin || isInspoAdmin;
 
-    if (!isGuideAdmin) {
-      // Keep them on login with an error; clear the non-admin session.
+    if (!isAnyAdmin) {
       await supabase.auth.signOut();
-      if (!isLoginRoute || request.nextUrl.searchParams.get("error") !== "unauthorized") {
+      if (
+        !isLoginRoute ||
+        request.nextUrl.searchParams.get("error") !== "unauthorized"
+      ) {
         const url = request.nextUrl.clone();
         url.pathname = "/admin/login";
         url.searchParams.set("error", "unauthorized");
@@ -68,9 +72,27 @@ export async function updateSession(request: NextRequest) {
       return supabaseResponse;
     }
 
+    if (pathname.startsWith("/admin/guides") && !isGuideAdmin) {
+      const url = request.nextUrl.clone();
+      url.pathname = isInspoAdmin ? "/admin/inspo" : "/admin/login";
+      return NextResponse.redirect(url);
+    }
+
+    if (pathname.startsWith("/admin/inspo") && !isInspoAdmin) {
+      const url = request.nextUrl.clone();
+      url.pathname = isGuideAdmin ? "/admin/guides" : "/admin/login";
+      return NextResponse.redirect(url);
+    }
+
     if (isLoginRoute) {
       const url = request.nextUrl.clone();
-      url.pathname = "/admin/guides";
+      url.pathname = isGuideAdmin ? "/admin/guides" : "/admin/inspo";
+      return NextResponse.redirect(url);
+    }
+
+    if (pathname === "/admin" || pathname === "/admin/") {
+      const url = request.nextUrl.clone();
+      url.pathname = isGuideAdmin ? "/admin/guides" : "/admin/inspo";
       return NextResponse.redirect(url);
     }
   }
