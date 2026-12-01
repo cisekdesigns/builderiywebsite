@@ -2,6 +2,8 @@
 
 import { useMemo, useRef, useState, useTransition } from "react";
 import {
+  createInspoCoverUploadUrl,
+  createInspoPhotographUploadUrl,
   deleteInspoCollection,
   saveInspoCollection,
 } from "@/app/admin/inspo/actions";
@@ -12,7 +14,9 @@ import {
   INSPO_HERO_ASPECT_RATIO,
   prepareMagazinePhotograph,
 } from "@/lib/inspo/imageCrop";
+import { createClient } from "@/lib/supabase/client";
 import {
+  INSPO_IMAGES_BUCKET,
   INSPO_PHOTO_ASPECT_RATIO,
   type InspoCollectionRow,
   type InspoPhotographWithUrl,
@@ -20,6 +24,8 @@ import {
 
 type PendingPhoto = {
   key: string;
+  /** Stable id used for Storage path + DB insert on save. */
+  photographId: string;
   file: File;
   previewUrl: string;
   /** Original file kept so Adjust Crop can reopen the source. */
@@ -125,6 +131,7 @@ export default function InspoCollectionForm({
         const file = await prepareMagazinePhotograph(sourceFile);
         prepared.push({
           key: crypto.randomUUID(),
+          photographId: crypto.randomUUID(),
           file,
           previewUrl: URL.createObjectURL(file),
           sourceFile,
@@ -231,7 +238,23 @@ export default function InspoCollectionForm({
     });
   }
 
-  function onSubmit(event: React.FormEvent<HTMLFormElement>) {
+  async function uploadFileToSignedUrl(
+    file: File,
+    ticket: { path: string; token: string },
+  ) {
+    const supabase = createClient();
+    const { error } = await supabase.storage
+      .from(INSPO_IMAGES_BUCKET)
+      .uploadToSignedUrl(ticket.path, ticket.token, file, {
+        contentType: file.type || "image/jpeg",
+      });
+    if (error) {
+      throw new Error(error.message || "Image upload failed.");
+    }
+    return ticket.path;
+  }
+
+  async function onSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!formRef.current) return;
     if (preparingRef.current) {
@@ -239,34 +262,137 @@ export default function InspoCollectionForm({
       return;
     }
     setClientError(null);
-    setUploadProgress("Saving collection…");
 
-    const formData = new FormData(formRef.current);
-    if (coverFile) {
-      formData.set("cover_image", coverFile);
-    }
-    formData.set(
-      "photo_order_json",
-      JSON.stringify(photoIds.filter((id) => !removedIds.includes(id))),
-    );
-    formData.set("remove_photo_ids_json", JSON.stringify(removedIds));
-    formData.set("new_photo_count", String(pendingPhotos.length));
-    pendingPhotos.forEach((item, index) => {
-      formData.set(`new_photo_${index}`, item.file);
-    });
+    const form = formRef.current;
+    const collectionIdForUpload = String(
+      form.querySelector<HTMLInputElement>('input[name="id"]')?.value ||
+        form.querySelector<HTMLInputElement>('input[name="new_collection_id"]')
+          ?.value ||
+        newCollectionId,
+    ).trim();
 
     const replaceEntries = Object.entries(replacements);
-    formData.set("replace_count", String(replaceEntries.length));
-    replaceEntries.forEach(([photographId, value], index) => {
-      formData.set(`replace_photo_id_${index}`, photographId);
-      formData.set(`replace_photo_file_${index}`, value.file);
-    });
+    const totalUploads =
+      (coverFile ? 1 : 0) + pendingPhotos.length + replaceEntries.length;
+    let uploadedCount = 0;
 
-    startTransition(() => {
-      void saveInspoCollection(formData).finally(() => {
-        setUploadProgress(null);
+    try {
+      let coverImagePath = "";
+      if (coverFile) {
+        setUploadProgress(
+          totalUploads > 1
+            ? `Uploading cover… 1 of ${totalUploads}`
+            : "Uploading cover…",
+        );
+        const ticket = await createInspoCoverUploadUrl({
+          collectionId: collectionIdForUpload,
+          contentType: coverFile.type || "image/jpeg",
+          fileSize: coverFile.size,
+        });
+        if (!ticket.ok) throw new Error(ticket.error);
+        coverImagePath = await uploadFileToSignedUrl(coverFile, ticket);
+        uploadedCount += 1;
+      }
+
+      const newPhotosPayload: Array<{
+        id: string;
+        image_path: string;
+        bytes: number;
+      }> = [];
+      for (let i = 0; i < pendingPhotos.length; i += 1) {
+        const item = pendingPhotos[i];
+        setUploadProgress(
+          `Uploading photographs… ${uploadedCount + 1} of ${totalUploads}`,
+        );
+        const ticket = await createInspoPhotographUploadUrl({
+          photographId: item.photographId,
+          contentType: item.file.type || "image/jpeg",
+          fileSize: item.file.size,
+        });
+        if (!ticket.ok) throw new Error(ticket.error);
+        const imagePath = await uploadFileToSignedUrl(item.file, ticket);
+        newPhotosPayload.push({
+          id: item.photographId,
+          image_path: imagePath,
+          bytes: item.file.size,
+        });
+        uploadedCount += 1;
+      }
+
+      const replacePhotosPayload: Array<{
+        id: string;
+        image_path: string;
+        bytes: number;
+      }> = [];
+      for (const [photographId, value] of replaceEntries) {
+        setUploadProgress(
+          `Uploading replacements… ${uploadedCount + 1} of ${totalUploads}`,
+        );
+        const ticket = await createInspoPhotographUploadUrl({
+          photographId,
+          contentType: value.file.type || "image/jpeg",
+          fileSize: value.file.size,
+        });
+        if (!ticket.ok) throw new Error(ticket.error);
+        const imagePath = await uploadFileToSignedUrl(value.file, ticket);
+        replacePhotosPayload.push({
+          id: photographId,
+          image_path: imagePath,
+          bytes: value.file.size,
+        });
+        uploadedCount += 1;
+      }
+
+      setUploadProgress("Saving collection…");
+      const formData = new FormData(form);
+      if (coverImagePath) {
+        formData.set("cover_image_path", coverImagePath);
+      }
+      formData.set(
+        "photo_order_json",
+        JSON.stringify(photoIds.filter((id) => !removedIds.includes(id))),
+      );
+      formData.set("remove_photo_ids_json", JSON.stringify(removedIds));
+      formData.set("new_photos_json", JSON.stringify(newPhotosPayload));
+      formData.set("replace_photos_json", JSON.stringify(replacePhotosPayload));
+
+      startTransition(() => {
+        void (async () => {
+          try {
+            const result = await saveInspoCollection(formData);
+            if (result && result.ok === false) {
+              // Keep pending local files so the admin can retry Save.
+              setClientError(result.error);
+            }
+          } catch (saveError) {
+            // Successful saves redirect; Next throws a special redirect error.
+            const digest =
+              saveError &&
+              typeof saveError === "object" &&
+              "digest" in saveError
+                ? String((saveError as { digest?: string }).digest || "")
+                : "";
+            if (!digest.startsWith("NEXT_REDIRECT")) {
+              setClientError(
+                saveError instanceof Error
+                  ? saveError.message
+                  : "Failed to save collection.",
+              );
+            }
+          } finally {
+            setUploadProgress(null);
+          }
+        })();
       });
-    });
+    } catch (uploadError) {
+      // Keep coverFile / pendingPhotos / replacements so the admin can retry.
+      setUploadProgress(null);
+      setClientError(
+        uploadError instanceof Error
+          ? uploadError.message
+          : "Image upload failed.",
+      );
+    }
   }
 
   const cropAspect =

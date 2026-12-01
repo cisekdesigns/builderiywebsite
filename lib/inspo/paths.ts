@@ -1,14 +1,38 @@
 import { INSPO_IMAGES_BUCKET } from "@/lib/inspo/types";
 
+export function extensionFromContentType(contentType: string): string {
+  if (contentType === "image/jpeg") return "jpg";
+  if (contentType === "image/png") return "png";
+  if (contentType === "image/webp") return "webp";
+  return "jpg";
+}
+
 export function extensionFromFile(file: File): string {
   const fromName = file.name.split(".").pop()?.toLowerCase();
   if (fromName && /^[a-z0-9]+$/.test(fromName) && fromName.length <= 5) {
     return fromName === "jpeg" ? "jpg" : fromName;
   }
-  if (file.type === "image/jpeg") return "jpg";
-  if (file.type === "image/png") return "png";
-  if (file.type === "image/webp") return "webp";
-  return "jpg";
+  return extensionFromContentType(file.type);
+}
+
+/** Reject path injection — cover objects must live under this collection. */
+export function isValidCoverImagePath(
+  collectionId: string,
+  path: string,
+): boolean {
+  return new RegExp(
+    `^collections/${collectionId}/cover-[a-zA-Z0-9_-]+\\.(jpe?g|png|webp)$`,
+  ).test(path);
+}
+
+/** Reject path injection — magazine objects must live under this photograph. */
+export function isValidMagazineImagePath(
+  photographId: string,
+  path: string,
+): boolean {
+  return new RegExp(
+    `^photographs/${photographId}/magazine-[a-zA-Z0-9_-]+\\.(jpe?g|png|webp)$`,
+  ).test(path);
 }
 
 export function coverImagePath(collectionId: string, ext: string, versionId: string) {

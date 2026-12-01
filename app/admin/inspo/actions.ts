@@ -7,7 +7,9 @@ import { isRedirectError } from "next/dist/client/components/redirect-error";
 import { requireInspoAdmin } from "@/lib/inspo/auth";
 import {
   coverImagePath,
-  extensionFromFile,
+  extensionFromContentType,
+  isValidCoverImagePath,
+  isValidMagazineImagePath,
   magazineImagePath,
   uniqueSlug,
 } from "@/lib/inspo/paths";
@@ -19,15 +21,8 @@ const ALLOWED_IMAGE_TYPES = new Set([
   "image/webp",
 ]);
 
-function isUploadedFile(value: FormDataEntryValue | null): value is File {
-  return value instanceof File && value.size > 0;
-}
-
-function assertAllowedImage(file: File) {
-  if (!ALLOWED_IMAGE_TYPES.has(file.type)) {
-    throw new Error("Please upload a JPEG, PNG, or WebP image.");
-  }
-}
+/** Per-file ceiling for signed uploads (bytes travel client → Storage, not through Vercel). */
+const MAX_INSPO_IMAGE_BYTES = 40 * 1024 * 1024;
 
 function isUuid(value: string): boolean {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
@@ -35,29 +30,37 @@ function isUuid(value: string): boolean {
   );
 }
 
-async function uploadInspoImage(
-  supabase: Awaited<ReturnType<typeof requireInspoAdmin>>["supabase"],
-  file: File,
-  path: string,
-) {
-  assertAllowedImage(file);
-  const { error } = await supabase.storage.from(INSPO_IMAGES_BUCKET).upload(path, file, {
-    upsert: false,
-    contentType: file.type,
-  });
-  if (error) {
-    throw new Error(`Image upload failed: ${error.message}`);
-  }
-  return path;
-}
-
-function redirectWithError(path: string, error: string): never {
-  redirect(`${path}?error=${encodeURIComponent(error)}`);
-}
-
 type Placement = "draft" | "discover" | "featured";
 
 type InspoAdminClient = Awaited<ReturnType<typeof requireInspoAdmin>>["supabase"];
+
+type UploadTicket =
+  | { ok: true; path: string; token: string }
+  | { ok: false; error: string };
+
+type NewPhotoPayload = {
+  id: string;
+  image_path: string;
+  bytes: number;
+};
+
+type ReplacePhotoPayload = {
+  id: string;
+  image_path: string;
+  bytes: number;
+};
+
+function parseJsonArray<T>(raw: string, label: string): T[] {
+  try {
+    const parsed = JSON.parse(raw || "[]");
+    if (!Array.isArray(parsed)) {
+      throw new Error(`Invalid ${label}.`);
+    }
+    return parsed as T[];
+  } catch {
+    throw new Error(`Invalid ${label}.`);
+  }
+}
 
 async function nextDiscoverSort(supabase: InspoAdminClient): Promise<number> {
   const { data: maxRow } = await supabase
@@ -145,7 +148,117 @@ async function applyPlacement(
   }
 }
 
-export async function saveInspoCollection(formData: FormData) {
+export async function createInspoCoverUploadUrl(input: {
+  collectionId: string;
+  contentType: string;
+  fileSize: number;
+}): Promise<UploadTicket> {
+  try {
+    const { supabase } = await requireInspoAdmin();
+    const collectionId = String(input.collectionId || "").trim();
+    const contentType = String(input.contentType || "").trim();
+    const fileSize = Number(input.fileSize);
+
+    if (!isUuid(collectionId)) {
+      return { ok: false, error: "Invalid collection." };
+    }
+    if (!ALLOWED_IMAGE_TYPES.has(contentType)) {
+      return { ok: false, error: "Please upload a JPEG, PNG, or WebP image." };
+    }
+    if (
+      !Number.isFinite(fileSize) ||
+      fileSize <= 0 ||
+      fileSize > MAX_INSPO_IMAGE_BYTES
+    ) {
+      return {
+        ok: false,
+        error: "Cover images must be 40 MB or smaller.",
+      };
+    }
+
+    const path = coverImagePath(
+      collectionId,
+      extensionFromContentType(contentType),
+      randomUUID().slice(0, 8),
+    );
+    const { data, error } = await supabase.storage
+      .from(INSPO_IMAGES_BUCKET)
+      .createSignedUploadUrl(path, { upsert: false });
+
+    if (error || !data?.token) {
+      return {
+        ok: false,
+        error: error?.message || "Could not prepare cover upload.",
+      };
+    }
+    return { ok: true, path, token: data.token };
+  } catch (error) {
+    return {
+      ok: false,
+      error:
+        error instanceof Error ? error.message : "Could not prepare cover upload.",
+    };
+  }
+}
+
+export async function createInspoPhotographUploadUrl(input: {
+  photographId: string;
+  contentType: string;
+  fileSize: number;
+}): Promise<UploadTicket> {
+  try {
+    const { supabase } = await requireInspoAdmin();
+    const photographId = String(input.photographId || "").trim();
+    const contentType = String(input.contentType || "").trim();
+    const fileSize = Number(input.fileSize);
+
+    if (!isUuid(photographId)) {
+      return { ok: false, error: "Invalid photograph." };
+    }
+    if (!ALLOWED_IMAGE_TYPES.has(contentType)) {
+      return { ok: false, error: "Please upload a JPEG, PNG, or WebP image." };
+    }
+    if (
+      !Number.isFinite(fileSize) ||
+      fileSize <= 0 ||
+      fileSize > MAX_INSPO_IMAGE_BYTES
+    ) {
+      return {
+        ok: false,
+        error: "Photographs must be 40 MB or smaller.",
+      };
+    }
+
+    const path = magazineImagePath(
+      photographId,
+      extensionFromContentType(contentType),
+      randomUUID().slice(0, 8),
+    );
+    const { data, error } = await supabase.storage
+      .from(INSPO_IMAGES_BUCKET)
+      .createSignedUploadUrl(path, { upsert: false });
+
+    if (error || !data?.token) {
+      return {
+        ok: false,
+        error: error?.message || "Could not prepare photograph upload.",
+      };
+    }
+    return { ok: true, path, token: data.token };
+  } catch (error) {
+    return {
+      ok: false,
+      error:
+        error instanceof Error
+          ? error.message
+          : "Could not prepare photograph upload.",
+    };
+  }
+}
+
+export async function saveInspoCollection(
+  formData: FormData,
+): Promise<{ ok: false; error: string } | void> {
   const { supabase } = await requireInspoAdmin();
 
   const existingId = String(formData.get("id") || "").trim();
@@ -155,14 +268,18 @@ export async function saveInspoCollection(formData: FormData) {
   const placementRaw = String(formData.get("placement") || "draft").trim();
   const existingSlug = String(formData.get("slug") || "").trim() || null;
   const existingCover = String(formData.get("existing_cover_path") || "").trim();
+  const uploadedCoverPath = String(formData.get("cover_image_path") || "").trim();
   const photoOrderRaw = String(formData.get("photo_order_json") || "[]");
+  const newPhotosRaw = String(formData.get("new_photos_json") || "[]");
+  const replacePhotosRaw = String(formData.get("replace_photos_json") || "[]");
+  const removeRaw = String(formData.get("remove_photo_ids_json") || "[]");
 
   const collectionId =
     existingId || (isUuid(proposedId) ? proposedId : randomUUID());
   const editPath = `/admin/inspo/${collectionId}`;
 
   if (!title) {
-    redirectWithError(existingId ? editPath : "/admin/inspo/new", "Title is required.");
+    return { ok: false, error: "Title is required." };
   }
 
   if (
@@ -170,22 +287,40 @@ export async function saveInspoCollection(formData: FormData) {
     placementRaw !== "discover" &&
     placementRaw !== "featured"
   ) {
-    redirectWithError(editPath, "Invalid publishing placement.");
+    return { ok: false, error: "Invalid publishing placement." };
   }
   const placement = placementRaw as Placement;
   const status = placement === "draft" ? "draft" : "published";
 
   let photoOrder: string[] = [];
+  let newPhotos: NewPhotoPayload[] = [];
+  let replacePhotos: ReplacePhotoPayload[] = [];
+  let removeIds: string[] = [];
   try {
-    const parsed = JSON.parse(photoOrderRaw);
-    if (Array.isArray(parsed)) {
-      photoOrder = parsed.filter((id): id is string => typeof id === "string");
+    const parsedOrder = JSON.parse(photoOrderRaw);
+    if (Array.isArray(parsedOrder)) {
+      photoOrder = parsedOrder.filter((id): id is string => typeof id === "string");
+    } else {
+      throw new Error("Invalid photograph order payload.");
     }
-  } catch {
-    redirectWithError(editPath, "Invalid photograph order payload.");
+    newPhotos = parseJsonArray<NewPhotoPayload>(newPhotosRaw, "new photographs payload");
+    replacePhotos = parseJsonArray<ReplacePhotoPayload>(
+      replacePhotosRaw,
+      "replacement photographs payload",
+    );
+    removeIds = parseJsonArray<string>(removeRaw, "photograph removal payload").filter(
+      (id): id is string => typeof id === "string" && isUuid(id),
+    );
+  } catch (parseError) {
+    return {
+      ok: false,
+      error:
+        parseError instanceof Error
+          ? parseError.message
+          : "Invalid photograph payload.",
+    };
   }
 
-  const coverFile = formData.get("cover_image");
   const slug = uniqueSlug(title, existingSlug);
 
   try {
@@ -198,13 +333,11 @@ export async function saveInspoCollection(formData: FormData) {
       : { data: null };
 
     let coverPath = existingCover || existing?.cover_image_path || null;
-    if (isUploadedFile(coverFile)) {
-      const versionId = randomUUID().slice(0, 8);
-      coverPath = await uploadInspoImage(
-        supabase,
-        coverFile,
-        coverImagePath(collectionId, extensionFromFile(coverFile), versionId),
-      );
+    if (uploadedCoverPath) {
+      if (!isValidCoverImagePath(collectionId, uploadedCoverPath)) {
+        throw new Error("Invalid cover image path.");
+      }
+      coverPath = uploadedCoverPath;
     }
 
     // Omit is_featured: authenticated has no INSERT/UPDATE grant on that column
@@ -236,19 +369,19 @@ export async function saveInspoCollection(formData: FormData) {
       if (error) throw new Error(error.message);
     }
 
-    // New photograph uploads (already cropped client-side as JPEG).
-    const newPhotoCount = Number(formData.get("new_photo_count") || 0);
+    // New photographs — bytes already in Storage via signed upload.
     const createdPhotoIds: string[] = [];
-    for (let i = 0; i < newPhotoCount; i += 1) {
-      const file = formData.get(`new_photo_${i}`);
-      if (!isUploadedFile(file)) continue;
-      const photographId = randomUUID();
-      const versionId = randomUUID().slice(0, 8);
-      const imagePath = await uploadInspoImage(
-        supabase,
-        file,
-        magazineImagePath(photographId, extensionFromFile(file), versionId),
-      );
+    for (let i = 0; i < newPhotos.length; i += 1) {
+      const entry = newPhotos[i];
+      const photographId = String(entry?.id || "").trim();
+      const imagePath = String(entry?.image_path || "").trim();
+      const bytes = Number(entry?.bytes);
+      if (!isUuid(photographId) || !imagePath) {
+        throw new Error("Invalid new photograph payload.");
+      }
+      if (!isValidMagazineImagePath(photographId, imagePath)) {
+        throw new Error("Invalid photograph storage path.");
+      }
 
       const { error: insertError } = await supabase.from("inspo_photographs").insert({
         id: photographId,
@@ -271,7 +404,7 @@ export async function saveInspoCollection(formData: FormData) {
           p_thumb_path: imagePath,
           p_width: null,
           p_height: null,
-          p_bytes: file.size,
+          p_bytes: Number.isFinite(bytes) && bytes > 0 ? bytes : null,
           p_checksum: null,
           p_source_type: "manual_upload",
           p_make_current: true,
@@ -281,18 +414,17 @@ export async function saveInspoCollection(formData: FormData) {
       createdPhotoIds.push(photographId);
     }
 
-    // Individual replacements.
-    const replaceCount = Number(formData.get("replace_count") || 0);
-    for (let i = 0; i < replaceCount; i += 1) {
-      const photographId = String(formData.get(`replace_photo_id_${i}`) || "").trim();
-      const file = formData.get(`replace_photo_file_${i}`);
-      if (!isUuid(photographId) || !isUploadedFile(file)) continue;
-      const versionId = randomUUID().slice(0, 8);
-      const imagePath = await uploadInspoImage(
-        supabase,
-        file,
-        magazineImagePath(photographId, extensionFromFile(file), versionId),
-      );
+    // Individual replacements — bytes already in Storage via signed upload.
+    for (const entry of replacePhotos) {
+      const photographId = String(entry?.id || "").trim();
+      const imagePath = String(entry?.image_path || "").trim();
+      const bytes = Number(entry?.bytes);
+      if (!isUuid(photographId) || !imagePath) {
+        throw new Error("Invalid replacement photograph payload.");
+      }
+      if (!isValidMagazineImagePath(photographId, imagePath)) {
+        throw new Error("Invalid replacement storage path.");
+      }
       const { error: replaceError } = await supabase.rpc(
         "replace_inspo_photograph_image",
         {
@@ -301,7 +433,7 @@ export async function saveInspoCollection(formData: FormData) {
           p_thumb_path: imagePath,
           p_width: null,
           p_height: null,
-          p_bytes: file.size,
+          p_bytes: Number.isFinite(bytes) && bytes > 0 ? bytes : null,
           p_checksum: null,
           p_source_type: "manual_upload",
         },
@@ -310,16 +442,6 @@ export async function saveInspoCollection(formData: FormData) {
     }
 
     // Soft removals (preserve Board snapshots).
-    const removeRaw = String(formData.get("remove_photo_ids_json") || "[]");
-    let removeIds: string[] = [];
-    try {
-      const parsed = JSON.parse(removeRaw);
-      if (Array.isArray(parsed)) {
-        removeIds = parsed.filter((id): id is string => typeof id === "string");
-      }
-    } catch {
-      throw new Error("Invalid photograph removal payload.");
-    }
     for (const photographId of removeIds) {
       const { error } = await supabase.rpc("soft_remove_inspo_photograph", {
         p_photograph_id: photographId,
@@ -365,9 +487,11 @@ export async function saveInspoCollection(formData: FormData) {
     if (isRedirectError(error)) {
       throw error;
     }
-    const message =
-      error instanceof Error ? error.message : "Failed to save collection.";
-    redirectWithError(existingId ? editPath : "/admin/inspo/new", message);
+    return {
+      ok: false,
+      error:
+        error instanceof Error ? error.message : "Failed to save collection.",
+    };
   }
 }
 
