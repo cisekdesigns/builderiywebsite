@@ -157,6 +157,22 @@ export default function Home() {
           <div className="mt-8 grid max-h-[22rem] gap-4 overflow-y-auto pr-1">
             <div className="rounded-xl border border-[#2A2A2A] bg-[#1C1C1C] p-5">
               <p className="text-xs uppercase tracking-[0.18em] text-[#9A9A9A]">
+                November 2026
+              </p>
+              <p className="mt-2 text-base text-[#FFFFFF]">
+                Pro-Exclusive Guides: The introduction of Pro Guides with step-by-step instructional videos, providing a more comprehensive building experience.
+              </p>
+            </div>
+            <div className="rounded-xl border border-[#2A2A2A] bg-[#1C1C1C] p-5">
+              <p className="text-xs uppercase tracking-[0.18em] text-[#9A9A9A]">
+                October 2026
+              </p>
+              <p className="mt-2 text-base text-[#FFFFFF]">
+                Enhanced BuilderiY Agents: Expanded Agent capabilities, including improved image recognition across conversations and the ability to discuss designs directly from Featured.
+              </p>
+            </div>
+            <div className="rounded-xl border border-[#2A2A2A] bg-[#1C1C1C] p-5">
+              <p className="text-xs uppercase tracking-[0.18em] text-[#9A9A9A]">
                 September 2026
               </p>
               <p className="mt-2 text-base text-[#FFFFFF]">
