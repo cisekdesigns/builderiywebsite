@@ -1,6 +1,7 @@
 "use server";
 
 import { redirect } from "next/navigation";
+import { firstAdminHomePath } from "@/lib/analytics/auth";
 import { createClient } from "@/lib/supabase/server";
 
 export async function signInWithPassword(formData: FormData) {
@@ -28,19 +29,22 @@ export async function signInWithPassword(formData: FormData) {
 
   const { data: profile } = await supabase
     .from("profiles")
-    .select("is_guide_admin, is_inspo_admin")
+    .select("is_guide_admin, is_inspo_admin, is_analytics_admin")
     .eq("id", user.id)
     .maybeSingle();
 
   const isGuideAdmin = Boolean(profile?.is_guide_admin);
   const isInspoAdmin = Boolean(profile?.is_inspo_admin);
+  const isAnalyticsAdmin = Boolean(profile?.is_analytics_admin);
 
-  if (!isGuideAdmin && !isInspoAdmin) {
+  if (!isGuideAdmin && !isInspoAdmin && !isAnalyticsAdmin) {
     await supabase.auth.signOut();
     redirect("/admin/login?error=unauthorized");
   }
 
-  redirect(isGuideAdmin ? "/admin/guides" : "/admin/inspo");
+  redirect(
+    firstAdminHomePath({ isGuideAdmin, isInspoAdmin, isAnalyticsAdmin }),
+  );
 }
 
 export async function signOut() {

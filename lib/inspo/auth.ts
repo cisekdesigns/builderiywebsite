@@ -32,12 +32,18 @@ export async function getAdminFlags() {
   } = await supabase.auth.getUser();
 
   if (!user) {
-    return { supabase, user: null, isGuideAdmin: false, isInspoAdmin: false };
+    return {
+      supabase,
+      user: null,
+      isGuideAdmin: false,
+      isInspoAdmin: false,
+      isAnalyticsAdmin: false,
+    };
   }
 
   const { data: profile } = await supabase
     .from("profiles")
-    .select("is_guide_admin, is_inspo_admin")
+    .select("is_guide_admin, is_inspo_admin, is_analytics_admin")
     .eq("id", user.id)
     .maybeSingle();
 
@@ -46,5 +52,6 @@ export async function getAdminFlags() {
     user,
     isGuideAdmin: Boolean(profile?.is_guide_admin),
     isInspoAdmin: Boolean(profile?.is_inspo_admin),
+    isAnalyticsAdmin: Boolean(profile?.is_analytics_admin),
   };
 }

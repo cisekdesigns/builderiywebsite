@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { signOut } from "@/app/admin/login/actions";
+import { firstAdminHomePath } from "@/lib/analytics/auth";
 import { getAdminFlags } from "@/lib/inspo/auth";
 
 export default async function AdminLayout({
@@ -7,11 +8,18 @@ export default async function AdminLayout({
 }: {
   children: React.ReactNode;
 }) {
-  const { user, isGuideAdmin, isInspoAdmin } = await getAdminFlags();
+  const { user, isGuideAdmin, isInspoAdmin, isAnalyticsAdmin } =
+    await getAdminFlags();
 
-  if (!user || (!isGuideAdmin && !isInspoAdmin)) {
+  if (!user || (!isGuideAdmin && !isInspoAdmin && !isAnalyticsAdmin)) {
     return <>{children}</>;
   }
+
+  const home = firstAdminHomePath({
+    isGuideAdmin,
+    isInspoAdmin,
+    isAnalyticsAdmin,
+  });
 
   return (
     <div className="min-h-screen bg-[#000000] text-[#FFFFFF]">
@@ -19,7 +27,7 @@ export default async function AdminLayout({
         <div className="mx-auto flex w-full max-w-5xl items-center justify-between px-6 py-4">
           <div className="flex items-center gap-6">
             <Link
-              href={isGuideAdmin ? "/admin/guides" : "/admin/inspo"}
+              href={home}
               className="text-sm tracking-[0.14em]"
               style={{ fontFamily: "Aboreto, serif" }}
             >
@@ -39,6 +47,14 @@ export default async function AdminLayout({
                 className="text-sm text-[#9A9A9A] transition hover:text-[#FFFFFF]"
               >
                 Inspo
+              </Link>
+            ) : null}
+            {isAnalyticsAdmin ? (
+              <Link
+                href="/admin/analytics"
+                className="text-sm text-[#9A9A9A] transition hover:text-[#FFFFFF]"
+              >
+                Analytics
               </Link>
             ) : null}
           </div>

@@ -1,5 +1,6 @@
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
+import { firstAdminHomePath } from "@/lib/analytics/auth";
 
 export async function updateSession(request: NextRequest) {
   let supabaseResponse = NextResponse.next({
@@ -50,13 +51,19 @@ export async function updateSession(request: NextRequest) {
   if (user) {
     const { data: profile } = await supabase
       .from("profiles")
-      .select("is_guide_admin, is_inspo_admin")
+      .select("is_guide_admin, is_inspo_admin, is_analytics_admin")
       .eq("id", user.id)
       .maybeSingle();
 
     const isGuideAdmin = Boolean(profile?.is_guide_admin);
     const isInspoAdmin = Boolean(profile?.is_inspo_admin);
-    const isAnyAdmin = isGuideAdmin || isInspoAdmin;
+    const isAnalyticsAdmin = Boolean(profile?.is_analytics_admin);
+    const isAnyAdmin = isGuideAdmin || isInspoAdmin || isAnalyticsAdmin;
+    const home = firstAdminHomePath({
+      isGuideAdmin,
+      isInspoAdmin,
+      isAnalyticsAdmin,
+    });
 
     if (!isAnyAdmin) {
       await supabase.auth.signOut();
@@ -74,25 +81,31 @@ export async function updateSession(request: NextRequest) {
 
     if (pathname.startsWith("/admin/guides") && !isGuideAdmin) {
       const url = request.nextUrl.clone();
-      url.pathname = isInspoAdmin ? "/admin/inspo" : "/admin/login";
+      url.pathname = home;
       return NextResponse.redirect(url);
     }
 
     if (pathname.startsWith("/admin/inspo") && !isInspoAdmin) {
       const url = request.nextUrl.clone();
-      url.pathname = isGuideAdmin ? "/admin/guides" : "/admin/login";
+      url.pathname = home;
+      return NextResponse.redirect(url);
+    }
+
+    if (pathname.startsWith("/admin/analytics") && !isAnalyticsAdmin) {
+      const url = request.nextUrl.clone();
+      url.pathname = home;
       return NextResponse.redirect(url);
     }
 
     if (isLoginRoute) {
       const url = request.nextUrl.clone();
-      url.pathname = isGuideAdmin ? "/admin/guides" : "/admin/inspo";
+      url.pathname = home;
       return NextResponse.redirect(url);
     }
 
     if (pathname === "/admin" || pathname === "/admin/") {
       const url = request.nextUrl.clone();
-      url.pathname = isGuideAdmin ? "/admin/guides" : "/admin/inspo";
+      url.pathname = home;
       return NextResponse.redirect(url);
     }
   }
