@@ -1,6 +1,7 @@
 "use client";
 
-import { useMemo, useRef, useState, useTransition } from "react";
+import { useEffect, useMemo, useRef, useState, useTransition } from "react";
+import { usePathname, useRouter } from "next/navigation";
 import {
   createInspoCoverUploadUrl,
   createInspoPhotographUploadUrl,
@@ -80,16 +81,78 @@ export default function InspoCollectionForm({
   >({});
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [clientError, setClientError] = useState<string | null>(null);
+  const [showSavedBanner, setShowSavedBanner] = useState(saved);
   const [uploadProgress, setUploadProgress] = useState<string | null>(null);
+
+  // Server-action redirect updates `saved` without always remounting this client
+  // form; re-show the banner after a successful save.
+  useEffect(() => {
+    if (saved) {
+      setShowSavedBanner(true);
+      setClientError(null);
+    }
+  }, [saved]);
   const [cropTarget, setCropTarget] = useState<CropTarget | null>(null);
   const [generateOpen, setGenerateOpen] = useState(false);
   const [pending, startTransition] = useTransition();
   const formRef = useRef<HTMLFormElement>(null);
   const preparingRef = useRef(false);
+  const savingRef = useRef(false);
+  /**
+   * Paths already uploaded this editing session for a pending photographId.
+   * Retries reuse the same Storage object instead of minting a new version.
+   */
+  const uploadedPendingPathsRef = useRef<
+    Map<string, { image_path: string; bytes: number }>
+  >(new Map());
+  const router = useRouter();
+  const pathname = usePathname();
   const newCollectionId = useMemo(
     () => collection?.id || crypto.randomUUID(),
     [collection?.id],
   );
+
+  function clearSavedBannerFromUrl() {
+    setShowSavedBanner(false);
+    if (
+      typeof window !== "undefined" &&
+      window.location.search.includes("saved=")
+    ) {
+      router.replace(pathname, { scroll: false });
+    }
+  }
+
+  function releasePendingPhoto(item: PendingPhoto) {
+    if (item.previewUrl.startsWith("blob:")) {
+      URL.revokeObjectURL(item.previewUrl);
+    }
+    uploadedPendingPathsRef.current.delete(item.photographId);
+  }
+
+  /** Move successfully persisted pending photos into the existing-photo order. */
+  function promotePersistedPendingPhotos(persistedIds: string[]) {
+    if (persistedIds.length === 0) return;
+    const persisted = new Set(persistedIds);
+    setPendingPhotos((prev) => {
+      const keep: PendingPhoto[] = [];
+      for (const item of prev) {
+        if (persisted.has(item.photographId)) {
+          releasePendingPhoto(item);
+          continue;
+        }
+        keep.push(item);
+      }
+      return keep;
+    });
+    setPhotoIds((prev) => {
+      const next = [...prev];
+      for (const id of persistedIds) {
+        if (!next.includes(id)) next.push(id);
+      }
+      return next;
+    });
+    router.refresh();
+  }
 
   const visiblePhotos = photoIds
     .filter((id) => !removedIds.includes(id))
@@ -231,8 +294,8 @@ export default function InspoCollectionForm({
   function removePendingPhoto(key: string) {
     setPendingPhotos((prev) => {
       const target = prev.find((item) => item.key === key);
-      if (target?.previewUrl.startsWith("blob:")) {
-        URL.revokeObjectURL(target.previewUrl);
+      if (target) {
+        releasePendingPhoto(target);
       }
       return prev.filter((item) => item.key !== key);
     });
@@ -261,6 +324,11 @@ export default function InspoCollectionForm({
       setClientError("Please wait for photograph preparation to finish.");
       return;
     }
+    if (savingRef.current || pending) {
+      return;
+    }
+    savingRef.current = true;
+    clearSavedBannerFromUrl();
     setClientError(null);
 
     const form = formRef.current;
@@ -272,8 +340,11 @@ export default function InspoCollectionForm({
     ).trim();
 
     const replaceEntries = Object.entries(replacements);
+    const pendingNeedingUpload = pendingPhotos.filter(
+      (item) => !uploadedPendingPathsRef.current.has(item.photographId),
+    );
     const totalUploads =
-      (coverFile ? 1 : 0) + pendingPhotos.length + replaceEntries.length;
+      (coverFile ? 1 : 0) + pendingNeedingUpload.length + replaceEntries.length;
     let uploadedCount = 0;
 
     try {
@@ -301,6 +372,16 @@ export default function InspoCollectionForm({
       }> = [];
       for (let i = 0; i < pendingPhotos.length; i += 1) {
         const item = pendingPhotos[i];
+        const cached = uploadedPendingPathsRef.current.get(item.photographId);
+        if (cached) {
+          newPhotosPayload.push({
+            id: item.photographId,
+            image_path: cached.image_path,
+            bytes: cached.bytes,
+          });
+          continue;
+        }
+
         setUploadProgress(
           `Uploading photographs… ${uploadedCount + 1} of ${totalUploads}`,
         );
@@ -311,11 +392,16 @@ export default function InspoCollectionForm({
         });
         if (!ticket.ok) throw new Error(ticket.error);
         const imagePath = await uploadFileToSignedUrl(item.file, ticket);
-        newPhotosPayload.push({
+        const entry = {
           id: item.photographId,
           image_path: imagePath,
           bytes: item.file.size,
+        };
+        uploadedPendingPathsRef.current.set(item.photographId, {
+          image_path: imagePath,
+          bytes: item.file.size,
         });
+        newPhotosPayload.push(entry);
         uploadedCount += 1;
       }
 
@@ -361,7 +447,8 @@ export default function InspoCollectionForm({
           try {
             const result = await saveInspoCollection(formData);
             if (result && result.ok === false) {
-              // Keep pending local files so the admin can retry Save.
+              promotePersistedPendingPhotos(result.persisted_photo_ids || []);
+              setShowSavedBanner(false);
               setClientError(result.error);
             }
           } catch (saveError) {
@@ -373,6 +460,7 @@ export default function InspoCollectionForm({
                 ? String((saveError as { digest?: string }).digest || "")
                 : "";
             if (!digest.startsWith("NEXT_REDIRECT")) {
+              setShowSavedBanner(false);
               setClientError(
                 saveError instanceof Error
                   ? saveError.message
@@ -381,12 +469,16 @@ export default function InspoCollectionForm({
             }
           } finally {
             setUploadProgress(null);
+            savingRef.current = false;
           }
         })();
       });
     } catch (uploadError) {
       // Keep coverFile / pendingPhotos / replacements so the admin can retry.
+      // Already-uploaded pending paths remain cached for the next attempt.
       setUploadProgress(null);
+      savingRef.current = false;
+      setShowSavedBanner(false);
       setClientError(
         uploadError instanceof Error
           ? uploadError.message
@@ -412,7 +504,7 @@ export default function InspoCollectionForm({
       />
       <input type="hidden" name="placement" value={placement} />
 
-      {saved ? (
+      {showSavedBanner && !(clientError || error) ? (
         <p className="rounded-xl border border-[#3DDC84]/40 bg-[#3DDC84]/10 px-4 py-3 text-sm text-[#EDEBE4]">
           Collection saved.
         </p>

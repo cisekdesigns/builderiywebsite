@@ -256,10 +256,229 @@ export async function createInspoPhotographUploadUrl(input: {
   }
 }
 
+type SaveInspoCollectionResult =
+  | { ok: false; error: string; persisted_photo_ids: string[] }
+  | void;
+
+/**
+ * Idempotent new-photograph ensure for Save retries.
+ * - Missing row → insert + ensure asset
+ * - Same collection + same image_path → reuse existing asset row (never duplicate-insert)
+ * - Same collection + different valid magazine path for this id → update paths + register new asset
+ *   (retry may upload a new versioned object before client clears pending state)
+ * - Wrong collection or foreign path → hard error (never reassign IDs)
+ * Returns only after photograph row + matching current asset association are verified.
+ */
+async function ensureNewPhotograph(
+  supabase: InspoAdminClient,
+  input: {
+    collectionId: string;
+    photographId: string;
+    imagePath: string;
+    bytes: number | null;
+    sortOrder: number;
+    status: "published" | "draft";
+  },
+): Promise<void> {
+  const { collectionId, photographId, imagePath, bytes, sortOrder, status } =
+    input;
+
+  const { data: existing, error: existingError } = await supabase
+    .from("inspo_photographs")
+    .select("id, collection_id, image_path, thumb_path, current_asset_id")
+    .eq("id", photographId)
+    .maybeSingle();
+  if (existingError) throw new Error(existingError.message);
+
+  if (existing) {
+    if (existing.collection_id !== collectionId) {
+      throw new Error(
+        "Photograph ID already belongs to a different collection.",
+      );
+    }
+    const existingPath = String(existing.image_path || "");
+    if (
+      existingPath !== imagePath &&
+      !isValidMagazineImagePath(photographId, existingPath)
+    ) {
+      throw new Error(
+        "Existing photograph asset path does not match this photograph.",
+      );
+    }
+    if (existingPath !== imagePath) {
+      // Retry uploaded a new versioned object under the same photograph folder.
+      const { error: updateError } = await supabase
+        .from("inspo_photographs")
+        .update({
+          image_path: imagePath,
+          thumb_path: imagePath,
+          bytes: bytes,
+          updated_at: new Date().toISOString(),
+        })
+        .eq("id", photographId)
+        .eq("collection_id", collectionId);
+      if (updateError) throw new Error(updateError.message);
+    }
+  } else {
+    const { error: insertError } = await supabase.from("inspo_photographs").insert({
+      id: photographId,
+      collection_id: collectionId,
+      sort_order: sortOrder,
+      image_path: imagePath,
+      thumb_path: imagePath,
+      aspect_ratio: 9 / 16,
+      source_type: "manual_upload",
+      authenticity: "authentic",
+      status,
+      bytes: bytes,
+    });
+    if (insertError) {
+      // Concurrent retry may have inserted between select and insert.
+      if (insertError.code === "23505") {
+        const { data: raced, error: racedError } = await supabase
+          .from("inspo_photographs")
+          .select("id, collection_id, image_path")
+          .eq("id", photographId)
+          .maybeSingle();
+        if (racedError) throw new Error(racedError.message);
+        if (!raced || raced.collection_id !== collectionId) {
+          throw new Error(insertError.message);
+        }
+        if (
+          raced.image_path !== imagePath &&
+          !isValidMagazineImagePath(photographId, String(raced.image_path || ""))
+        ) {
+          throw new Error(insertError.message);
+        }
+      } else {
+        throw new Error(insertError.message);
+      }
+    }
+  }
+
+  await ensurePhotographAsset(supabase, {
+    photographId,
+    imagePath,
+    bytes,
+  });
+  await verifyPhotographAssetAssociation(supabase, {
+    photographId,
+    imagePath,
+  });
+}
+
+/**
+ * Reuse an existing asset for this image_path when it already belongs to the
+ * photograph. Only call register_inspo_photograph_asset when no matching asset
+ * row exists (RPC always inserts; duplicates hit image_path unique).
+ */
+async function ensurePhotographAsset(
+  supabase: InspoAdminClient,
+  input: {
+    photographId: string;
+    imagePath: string;
+    bytes: number | null;
+  },
+): Promise<void> {
+  const { photographId, imagePath, bytes } = input;
+
+  const { data: existingAsset, error: assetLookupError } = await supabase
+    .from("inspo_photograph_assets")
+    .select("id, photograph_id, image_path")
+    .eq("image_path", imagePath)
+    .maybeSingle();
+  if (assetLookupError) throw new Error(assetLookupError.message);
+
+  if (existingAsset) {
+    if (existingAsset.photograph_id !== photographId) {
+      throw new Error(
+        "Image path already registered to a different photograph.",
+      );
+    }
+
+    const { data: photo, error: photoError } = await supabase
+      .from("inspo_photographs")
+      .select("id, current_asset_id, image_path, thumb_path")
+      .eq("id", photographId)
+      .maybeSingle();
+    if (photoError) throw new Error(photoError.message);
+    if (!photo) throw new Error("Photograph not found after asset lookup.");
+
+    if (
+      photo.current_asset_id !== existingAsset.id ||
+      String(photo.image_path || "") !== imagePath ||
+      String(photo.thumb_path || "") !== imagePath
+    ) {
+      const { error: linkError } = await supabase
+        .from("inspo_photographs")
+        .update({
+          current_asset_id: existingAsset.id,
+          image_path: imagePath,
+          thumb_path: imagePath,
+          bytes: bytes,
+          updated_at: new Date().toISOString(),
+        })
+        .eq("id", photographId);
+      if (linkError) throw new Error(linkError.message);
+    }
+    return;
+  }
+
+  const { error: assetError } = await supabase.rpc(
+    "register_inspo_photograph_asset",
+    {
+      p_photograph_id: photographId,
+      p_image_path: imagePath,
+      p_thumb_path: imagePath,
+      p_width: null,
+      p_height: null,
+      p_bytes: bytes,
+      p_checksum: null,
+      p_source_type: "manual_upload",
+      p_make_current: true,
+    },
+  );
+  if (assetError) throw new Error(assetError.message);
+}
+
+async function verifyPhotographAssetAssociation(
+  supabase: InspoAdminClient,
+  input: { photographId: string; imagePath: string },
+): Promise<void> {
+  const { photographId, imagePath } = input;
+  const { data: photo, error: photoError } = await supabase
+    .from("inspo_photographs")
+    .select("id, current_asset_id, image_path")
+    .eq("id", photographId)
+    .maybeSingle();
+  if (photoError) throw new Error(photoError.message);
+  if (!photo?.current_asset_id) {
+    throw new Error("Photograph asset association missing after save.");
+  }
+  if (String(photo.image_path || "") !== imagePath) {
+    throw new Error("Photograph image path mismatch after asset ensure.");
+  }
+
+  const { data: asset, error: assetError } = await supabase
+    .from("inspo_photograph_assets")
+    .select("id, photograph_id, image_path")
+    .eq("id", photo.current_asset_id)
+    .maybeSingle();
+  if (assetError) throw new Error(assetError.message);
+  if (
+    !asset ||
+    asset.photograph_id !== photographId ||
+    String(asset.image_path || "") !== imagePath
+  ) {
+    throw new Error("Photograph asset verification failed after save.");
+  }
+}
+
 export async function saveInspoCollection(
   formData: FormData,
-): Promise<{ ok: false; error: string } | void> {
+): Promise<SaveInspoCollectionResult> {
   const { supabase } = await requireInspoAdmin();
+  const persistedPhotoIds: string[] = [];
 
   const existingId = String(formData.get("id") || "").trim();
   const proposedId = String(formData.get("new_collection_id") || "").trim();
@@ -279,7 +498,7 @@ export async function saveInspoCollection(
   const editPath = `/admin/inspo/${collectionId}`;
 
   if (!title) {
-    return { ok: false, error: "Title is required." };
+    return { ok: false, error: "Title is required.", persisted_photo_ids: [] };
   }
 
   if (
@@ -287,7 +506,11 @@ export async function saveInspoCollection(
     placementRaw !== "discover" &&
     placementRaw !== "featured"
   ) {
-    return { ok: false, error: "Invalid publishing placement." };
+    return {
+      ok: false,
+      error: "Invalid publishing placement.",
+      persisted_photo_ids: [],
+    };
   }
   const placement = placementRaw as Placement;
   const status = placement === "draft" ? "draft" : "published";
@@ -318,6 +541,7 @@ export async function saveInspoCollection(
         parseError instanceof Error
           ? parseError.message
           : "Invalid photograph payload.",
+      persisted_photo_ids: [],
     };
   }
 
@@ -370,6 +594,7 @@ export async function saveInspoCollection(
     }
 
     // New photographs — bytes already in Storage via signed upload.
+    // Idempotent: retries after a partial save must not hit inspo_photographs_pkey.
     const createdPhotoIds: string[] = [];
     for (let i = 0; i < newPhotos.length; i += 1) {
       const entry = newPhotos[i];
@@ -383,35 +608,16 @@ export async function saveInspoCollection(
         throw new Error("Invalid photograph storage path.");
       }
 
-      const { error: insertError } = await supabase.from("inspo_photographs").insert({
-        id: photographId,
-        collection_id: collectionId,
-        sort_order: 10000 + i,
-        image_path: imagePath,
-        thumb_path: imagePath,
-        aspect_ratio: 9 / 16,
-        source_type: "manual_upload",
-        authenticity: "authentic",
+      await ensureNewPhotograph(supabase, {
+        collectionId,
+        photographId,
+        imagePath,
+        bytes: Number.isFinite(bytes) && bytes > 0 ? bytes : null,
+        sortOrder: 10000 + i,
         status: status === "published" ? "published" : "draft",
       });
-      if (insertError) throw new Error(insertError.message);
-
-      const { error: assetError } = await supabase.rpc(
-        "register_inspo_photograph_asset",
-        {
-          p_photograph_id: photographId,
-          p_image_path: imagePath,
-          p_thumb_path: imagePath,
-          p_width: null,
-          p_height: null,
-          p_bytes: Number.isFinite(bytes) && bytes > 0 ? bytes : null,
-          p_checksum: null,
-          p_source_type: "manual_upload",
-          p_make_current: true,
-        },
-      );
-      if (assetError) throw new Error(assetError.message);
       createdPhotoIds.push(photographId);
+      persistedPhotoIds.push(photographId);
     }
 
     // Individual replacements — bytes already in Storage via signed upload.
@@ -449,10 +655,30 @@ export async function saveInspoCollection(
       if (error) throw new Error(error.message);
     }
 
-    const finalOrder = [
-      ...photoOrder.filter((id) => !removeIds.includes(id)),
-      ...createdPhotoIds,
-    ];
+    // Reorder must list every active photograph exactly once. Prefer the
+    // client order, then append any active IDs the form omitted (partial-save
+    // retries / stale photoIds). Drop soft-removed or unknown IDs.
+    const { data: activeRows, error: activeError } = await supabase
+      .from("inspo_photographs")
+      .select("id")
+      .eq("collection_id", collectionId)
+      .is("removed_from_discovery_at", null)
+      .order("sort_order", { ascending: true });
+    if (activeError) throw new Error(activeError.message);
+
+    const activeIds = (activeRows || []).map((row) => String(row.id));
+    const activeSet = new Set(activeIds);
+    const preferredOrder = [
+      ...new Set([
+        ...photoOrder.filter((id) => !removeIds.includes(id)),
+        ...createdPhotoIds,
+      ]),
+    ].filter((id) => activeSet.has(id));
+    const missingActiveIds = activeIds.filter(
+      (id) => !preferredOrder.includes(id),
+    );
+    const finalOrder = [...preferredOrder, ...missingActiveIds];
+
     if (finalOrder.length > 0) {
       const { error: reorderError } = await supabase.rpc(
         "reorder_inspo_photographs",
@@ -491,6 +717,7 @@ export async function saveInspoCollection(
       ok: false,
       error:
         error instanceof Error ? error.message : "Failed to save collection.",
+      persisted_photo_ids: persistedPhotoIds,
     };
   }
 }
