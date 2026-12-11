@@ -86,7 +86,8 @@ export default function Home() {
                   muted
                   loop
                   playsInline
-                  controls
+                  preload="metadata"
+                  disablePictureInPicture
                 >
                   <source src="/builderiy-preview.mp4" type="video/mp4" />
                 </video>
